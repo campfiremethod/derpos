@@ -69,20 +69,35 @@ async function loadFiles() {
   } catch (e) {
     console.warn("Saved files will be lost when this tab closes.", e);
   }
-  const response = await fetch(FILES);
-  if (!response.ok) throw new Error(`${FILES}: ${response.status}`);
-  return response.arrayBuffer();
+  return download(FILES);
+}
+
+// "no-cache" asks the server whether the file changed, so an update shows up at once.
+async function download(name, progress) {
+  const response = await fetch(name, { cache: "no-cache" });
+  if (!response.ok) throw new Error(`${name}: ${response.status}`);
+  const total = Number(response.headers.get("Content-Length"));
+  const parts = [];
+  let loaded = 0;
+  for (const reader = response.body.getReader(); ;) {
+    const { done, value } = await reader.read();
+    if (done) return new Blob(parts).arrayBuffer();
+    parts.push(value);
+    loaded += value.length;
+    if (progress && total) progress(Math.min(100, Math.floor(100 * loaded / total)));
+  }
 }
 
 let emulator = null;
-loadFiles().then(start, () => { status.textContent = `Could not load ${FILES}`; });
+Promise.all([download(DISK, percent => { status.textContent = `Loading ${percent}%`; }), loadFiles()])
+  .then(start, () => { status.textContent = "Could not load DerpOS"; });
 
-function start(files) {
+function start([disk, files]) {
   emulator = new V86({
     wasm_path: "v86/v86.wasm",
     bios: { url: "v86/seabios.bin" },
     vga_bios: { url: "v86/vgabios.bin" },
-    hda: { url: DISK },
+    hda: { buffer: disk },
     hdb: { buffer: files },
     memory_size: 128 * 1024 * 1024,
     screen: { container: document.getElementById("screen") },
@@ -98,9 +113,6 @@ function start(files) {
   };
   emulator.add_listener("ide-write-end", () => { clearTimeout(timer); timer = setTimeout(keep, 100); });
   addEventListener("pagehide", () => { if (timer) { clearTimeout(timer); keep(); } });
-  emulator.add_listener("download-progress", e => {
-    if (e.file_name === DISK && e.total) status.textContent = `Loading ${Math.floor(100 * e.loaded / e.total)}%`;
-  });
   emulator.add_listener("download-error", e => {
     status.textContent = `Could not load ${e.file_name}`;
   });

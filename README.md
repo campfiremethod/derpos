@@ -1,5 +1,9 @@
 # DerpOS
 
+[![DerpOS](demo.gif)](https://campfiremethod.github.io/derpos/)
+
+https://campfiremethod.github.io/derpos/
+
 A bootable operating system written as one line of [Derplang](https://github.com/jessehorne/derplang),
 Jesse Horne's 2013 esoteric language. The line is `derpos.derp`.
 
