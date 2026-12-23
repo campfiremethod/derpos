@@ -14,9 +14,9 @@ body { display: flex; flex-direction: column; align-items: center; justify-conte
 #typing { position: fixed; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
 #keys { display: none; }
 @media (pointer: coarse) {
-  body { --keys: 56px; justify-content: flex-start; }
-  #keys { display: flex; gap: 4px; width: 100%; height: 56px; padding: 4px; box-sizing: border-box; }
-  #keys button { flex: 1; background: #222; color: #ccc; border: 0; font: 16px monospace; touch-action: none; user-select: none; -webkit-user-select: none; }
+  body { --keys: 104px; justify-content: flex-start; }
+  #keys { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; width: 100%; height: 104px; padding: 4px; box-sizing: border-box; }
+  #keys button { background: #222; color: #ccc; border: 0; font: 16px monospace; touch-action: none; user-select: none; -webkit-user-select: none; }
 }
 </style>
 </head>
@@ -31,40 +31,89 @@ body { display: flex; flex-direction: column; align-items: center; justify-conte
   <button data-key="f">F</button>
   <button data-key="r">R</button>
   <button data-key="x">X</button>
+  <button data-ctrl="c" aria-label="Control C">^C</button>
+  <button data-ctrl="s" aria-label="Control S">^S</button>
+  <button data-ctrl="x" aria-label="Control X">^X</button>
 </div>
 <input id="typing" aria-label="Keyboard input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
 <script src="v86/libv86.js"></script>
 <script>
 // To update DerpOS, replace this file.
 const DISK = "derpos.img";
+// A blank disk for saved files. Each visitor's own copy is kept in their browser, and an
+// update to this page or to DerpOS leaves it alone.
+const FILES = "derpos-files.img";
 
 const status = document.getElementById("status");
 const typing = document.getElementById("typing");
 
-const emulator = new V86({
-  wasm_path: "v86/v86.wasm",
-  bios: { url: "v86/seabios.bin" },
-  vga_bios: { url: "v86/vgabios.bin" },
-  hda: { url: DISK },
-  memory_size: 128 * 1024 * 1024,
-  screen: { container: document.getElementById("screen") },
-  disable_keyboard: true,
-  disable_mouse: true,
-  autostart: true,
+const db = new Promise((resolve, reject) => {
+  const request = indexedDB.open("derpos", 1);
+  request.onupgradeneeded = () => request.result.createObjectStore("disks");
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error);
 });
-emulator.add_listener("download-progress", e => {
-  if (e.file_name === DISK && e.total) status.textContent = `Loading ${Math.floor(100 * e.loaded / e.total)}%`;
-});
-emulator.add_listener("download-error", e => {
-  status.textContent = `Could not load ${e.file_name}`;
-});
-emulator.add_listener("emulator-started", () => status.remove());
+async function store(mode, action) {
+  const tx = (await db).transaction("disks", mode);
+  const request = action(tx.objectStore("disks"));
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve(request.result);
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+}
+
+async function loadFiles() {
+  try {
+    const saved = await store("readonly", disks => disks.get("files"));
+    if (saved) return saved;
+  } catch (e) {
+    console.warn("Saved files will be lost when this tab closes.", e);
+  }
+  const response = await fetch(FILES);
+  if (!response.ok) throw new Error(`${FILES}: ${response.status}`);
+  return response.arrayBuffer();
+}
+
+let emulator = null;
+loadFiles().then(start, () => { status.textContent = `Could not load ${FILES}`; });
+
+function start(files) {
+  emulator = new V86({
+    wasm_path: "v86/v86.wasm",
+    bios: { url: "v86/seabios.bin" },
+    vga_bios: { url: "v86/vgabios.bin" },
+    hda: { url: DISK },
+    hdb: { buffer: files },
+    memory_size: 128 * 1024 * 1024,
+    screen: { container: document.getElementById("screen") },
+    disable_keyboard: true,
+    disable_mouse: true,
+    autostart: true,
+  });
+  // v86 writes into the files buffer. Keep a copy once a burst of writes is over.
+  let timer = 0;
+  const keep = () => {
+    timer = 0;
+    store("readwrite", disks => disks.put(files, "files")).catch(e => console.warn("Not saved", e));
+  };
+  emulator.add_listener("ide-write-end", () => { clearTimeout(timer); timer = setTimeout(keep, 100); });
+  addEventListener("pagehide", () => { if (timer) { clearTimeout(timer); keep(); } });
+  emulator.add_listener("download-progress", e => {
+    if (e.file_name === DISK && e.total) status.textContent = `Loading ${Math.floor(100 * e.loaded / e.total)}%`;
+  });
+  emulator.add_listener("download-error", e => {
+    status.textContent = `Could not load ${e.file_name}`;
+  });
+  emulator.add_listener("emulator-started", () => status.remove());
+}
 
 // Keyboard. DerpOS expects a US keyboard, so characters are translated to US keys here and
 // every layout types what is printed on its keys. SHIFT marks keys that need shift.
 const SHIFT = 0x100, EXT = 0x200;
 const KEYS = { Escape: 0x01, Backspace: 0x0e, Tab: 0x0f, Enter: 0x1c, " ": 0x39,
-  ArrowUp: EXT | 0x48, ArrowLeft: EXT | 0x4b, ArrowRight: EXT | 0x4d, ArrowDown: EXT | 0x50 };
+  ArrowUp: EXT | 0x48, ArrowLeft: EXT | 0x4b, ArrowRight: EXT | 0x4d, ArrowDown: EXT | 0x50,
+  Home: EXT | 0x47, End: EXT | 0x4f, Delete: EXT | 0x53 };
+const CTRL = { c: 0x2e, q: 0x10, s: 0x1f, x: 0x2d };
 [[0x02, "1234567890-=", "!@#$%^&*()_+"], [0x10, "qwertyuiop[]", "QWERTYUIOP{}"],
  [0x1e, "asdfghjkl;'`", "ASDFGHJKL:\"~"], [0x2b, "\\zxcvbnm,./", "|ZXCVBNM<>?"]]
   .forEach(([first, plain, shifted]) => {
@@ -83,11 +132,13 @@ function next() {
   sending = queue.length > 0;
   if (!sending) return;
   const codes = queue.shift();
-  if (emulator.is_running()) emulator.keyboard_send_scancodes(codes);
+  if (emulator && emulator.is_running()) emulator.keyboard_send_scancodes(codes);
   setTimeout(next, 5);
 }
 const press = k => send([...(k & SHIFT ? [0x2a] : []), ...(k & EXT ? [0xe0] : []), k & 0x7f, ...(k & SHIFT ? [0xaa] : [])]);
 const release = k => send([...(k & EXT ? [0xe0] : []), k & 0x7f | 0x80]);
+
+const ctrl = letter => send([0x1d, CTRL[letter], CTRL[letter] | 0x80, 0x9d]);
 
 const held = new Map();
 function letGo(id) {
@@ -96,9 +147,10 @@ function letGo(id) {
 }
 
 addEventListener("keydown", e => {
-  if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "c") {
+  const letter = e.key.toLowerCase();
+  if ((e.ctrlKey && !e.altKey && CTRL[letter]) || (e.metaKey && letter === "s")) {
     e.preventDefault();
-    send([0x1d, 0x2e, 0xae, 0x9d]);
+    ctrl(letter);
     return;
   }
   if (e.metaKey || (e.ctrlKey && !e.altKey) || e.isComposing) return;
@@ -134,7 +186,12 @@ if (!matchMedia("(pointer: coarse)").matches) typing.focus({ preventScroll: true
 
 for (const b of document.querySelectorAll("#keys button")) {
   const k = KEYS[b.dataset.key];
-  b.addEventListener("pointerdown", e => { e.preventDefault(); held.set(b, k); press(k); });
+  b.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    if (b.dataset.ctrl) return ctrl(b.dataset.ctrl);
+    held.set(b, k);
+    press(k);
+  });
   for (const t of ["pointerup", "pointercancel", "pointerleave"]) b.addEventListener(t, () => letGo(b));
   b.addEventListener("contextmenu", e => e.preventDefault());
 }

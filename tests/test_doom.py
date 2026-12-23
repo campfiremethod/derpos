@@ -14,7 +14,7 @@ for game in sys.argv[3:] or games:
     want = want.split("\n")
     vm = VM(img, "disk", memory="128")
     vm.wake()
-    vm.send("ky:100:ru:z:doom:\n")
+    vm.send("KY:100:RU:z:doom:\n")
     vm.until("\n")
     start = time.time()
     vm.send("".join(k or "\n" for k in keys))       # one key per frame, newline = none

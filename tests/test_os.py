@@ -27,7 +27,7 @@ if not DOOM:
 check("boots to a prompt", "Type help" in out, out)
 out = vm.run("help")
 listed = re.findall(r"^  (\w+) ", out, re.M)
-check("help lists 16 programs", len(listed) == 16, out)
+check("help lists 23 programs", len(listed) == 23, out)
 check("empty line", vm.run("") == "")
 out = vm.run("nope")
 check("unknown program", out == "Not found: nope\n", out)
@@ -78,8 +78,8 @@ check("secrets vary", len(secrets) > 1, secrets)
 for line, want in [
         ("ou:derp:", "derp\n"), ("va:x:5:", ""), ("ou:x:", "5\n"), ("va:x:5:ad:x:x:2:ou:x:", "7\n"),
         ("va:x:3:la:top:ou:x:su:x:x:1:gt:x:0:top:end:", "3\n2\n1\n"), ("co:a:one:two:co:a:a:a:ou:a:", "onetwoonetwo\n"),
-        ("ou:1:go:7:ou:2:ou:3:", "1\n3\n"), ("fo:3:ou:hey:", "hey\n" * 3), ("ou:hi", "hi\n"),
-        ("a:b:c:", "Not found: a:b:c:\n"), ("ru:z:test:", "Hello World!\n"),
+        ("ou:1:go:7:ou:2:ou:3:", "1\n3\n"), ("fo:3:ou:hey:", "hey\n" * 3), ("ou:hi", "hi\n"), ("KY:15:", ""), ("ou:up:ou:me:ou:of:ou:no:", "up\nme\nof\nno\n"),
+        ("a:b:c:", "Not found: a:b:c:\n"), ("RU:z:test:", "Hello World!\n"),
         ("ad:q:cat:1:", "Error: cat is not a number.\n"),
         ("ou:x:eq:x", "0\nError: A command ran out of arguments.\n")]:
     got = vm.run(line)

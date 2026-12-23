@@ -10,6 +10,8 @@ hdr_lba   dd 0                      ; first sector of the compressed programs
 hdr_count dd 0                      ; sectors
 hdr_size  dd 0                      ; compressed bytes
 hdr_need  dd 0                      ; megabytes of memory needed
+mem_low   dw 0                      ; KB from 1 to 16 MB
+mem_high  dw 0                      ; 64 KB blocks above that
 
 stage2:
     mov ax, cs
@@ -27,8 +29,11 @@ stage2:
     jc .memok                       ; can't tell: try anyway
     test dx, dx
     jnz .cxdx
+    mov cx, ax
     mov dx, bx
 .cxdx:
+    mov [A(mem_low)], cx
+    mov [A(mem_high)], dx
     movzx eax, dx                   ; 64 KB blocks above 16 MB
     shr eax, 4
     add eax, 16

@@ -22,14 +22,17 @@ OPS = {
     "ip": (1, 0, True), "ra": (3, 0, False), "la": (1, None, False),
     "go": (1, None, False), "eq": (4, None, False), "gt": (4, None, False),
     "lt": (4, None, False), "fo": (2, None, False),
-    # DerpOS extensions
-    "pr": (1, None, False), "cl": (0, None, False), "tc": (1, None, False),
-    "nu": (2, 0, False), "ti": (1, 0, True), "ru": (2, 0, False),
-    "rb": (0, None, False), "of": (0, None, False), "tr": (1, None, False), "ky": (1, None, False),
-    "de": (2, 0, False), "wa": (1, None, False),
+    # DerpOS extensions: uppercase, so that ordinary words don't run as commands
+    "PR": (1, None, False), "CL": (0, None, False), "TC": (1, None, False),
+    "NU": (2, 0, False), "TI": (1, 0, True), "RU": (2, 0, False),
+    "RB": (0, None, False), "PW": (0, None, False), "TR": (1, None, False), "KY": (1, None, False),
+    "DE": (2, 0, False), "WA": (1, None, False), "UT": (1, 0, False), "MM": (2, 0, False),
+    "LE": (2, 0, False), "CH": (2, 0, True), "CU": (4, 0, True), "FI": (3, 0, False), "FR": (3, 0, False),
+    "WO": (2, 0, True), "RE": (2, 0, True), "GK": (1, 0, True), "HS": (1, None, False),
+    "SA": (3, 0, False), "LO": (2, 0, True), "ER": (2, 0, False), "LI": (2, 0, True),
 }
 COMPARE = ("eq", "gt", "lt")
-CONTROL = COMPARE + ("la", "go", "fo", "tr")
+CONTROL = COMPARE + ("la", "go", "fo", "TR")
 NUMBER = re.compile(r"[ \t]*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?[ \t]*\Z", re.A)
 
 
@@ -39,7 +42,7 @@ def op_table():
     out = ["optable:"]
     for op, (arity, dst, is_str) in OPS.items():
         kind = kinds.get(op, 0 if dst is not None else 1) | (16 if is_str else 0)
-        out += [f"db '{op}', {arity}, {kind}", "dd " + ("0" if op == "fo" else f"op_{op}")]
+        out += [f"db '{op}', {arity}, {kind}", "dd " + ("0" if op == "fo" else f"op_{op.lower()}")]
     return out + ["dd 0, 0"]
 
 
@@ -117,10 +120,10 @@ class Program:
             self.emit(f"{ins} rt_exit")
 
     def operation(self, op, a):
-        regs = ("eax", "ebx", "ecx") if OPS[op][1] is not None else ("ebx", "ecx")
+        regs = ("eax", "ebx", "ecx", "edx") if OPS[op][1] is not None else ("ebx", "ecx")
         for r, x in zip(regs, a):
             self.emit(f"mov {r}, {self.slot(x)}")
-        self.emit(f"call op_{op}")
+        self.emit(f"call op_{op.lower()}")
 
     def compile(self, sym):
         self.sym = sym
@@ -136,9 +139,9 @@ class Program:
             elif tok == "go":
                 self.emit("call rt_tick")
                 self.jump(a[0])
-            elif tok == "tr":
+            elif tok == "TR":
                 if a[0] not in self.labels:
-                    sys.exit(f"derpc: {self.name}: tr needs a label, and '{a[0]}' is not one")
+                    sys.exit(f"derpc: {self.name}: TR needs a label, and '{a[0]}' is not one")
                 self.emit(f"mov dword [trap], {sym}_t{self.labels[a[0]][0]}")
             elif tok in COMPARE:
                 for x in a[:2]:
@@ -199,6 +202,15 @@ def unfold(source):
     return "\n".join(out)
 
 
+FILES, FILE_SECTORS = 64, 33        # must match runtime.asm
+
+
+def make_files_disk(path):
+    """A blank disk for saved files. Never touches one that exists."""
+    with open(path, "xb") as f:
+        f.write(b"DERPFS01".ljust((1 + FILES * FILE_SECTORS) * 512, b"\0"))
+
+
 def build(paths, out, keep_asm=None):
     def warn(msg):
         print("derpc: warning:", msg, file=sys.stderr)
@@ -250,6 +262,7 @@ if __name__ == "__main__":
     ap.add_argument("programs", nargs="+", help=".derp files; the first one is the OS, the rest are run by name")
     ap.add_argument("-o", "--output", default="derpos.img")
     ap.add_argument("-S", "--asm", help="also write the generated assembly here")
+    ap.add_argument("--files", metavar="FILES.IMG", help="also create a blank disk for saved files, unless it exists")
     ap.add_argument("--unfold", action="store_true", help="print the first program one command per line, and stop")
     a = ap.parse_args()
     if a.unfold:
@@ -257,3 +270,5 @@ if __name__ == "__main__":
             print(unfold(f.read()))
     else:
         build(a.programs, a.output, a.asm)
+        if a.files and not os.path.exists(a.files):
+            make_files_disk(a.files)

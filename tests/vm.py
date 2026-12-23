@@ -3,11 +3,13 @@ import atexit, os, socket, subprocess, tempfile, time
 
 PROMPT = "derp> "
 KEYS = {" ": "spc", "\n": "ret", "\b": "backspace", ".": "dot", "-": "minus", "/": "slash",
-        "*": "shift-8", "+": "shift-equal", "'": "apostrophe", "!": "shift-1", "?": "shift-slash", ":": "shift-semicolon", ",": "comma", "=": "equal"}
+        "*": "shift-8", "+": "shift-equal", "'": "apostrophe", "!": "shift-1", "?": "shift-slash", ":": "shift-semicolon", ",": "comma", "=": "equal", "<": "shift-comma"}
 
 
 class VM:
-    def __init__(self, image, drive="floppy", extra=(), memory="64"):
+    def __init__(self, image, drive="floppy", extra=(), memory="128", files=None):
+        if files:
+            extra = [*extra, "-drive", f"file={files},format=raw,if=ide,index=1"]
         self.dir = tempfile.mkdtemp()
         s, m = self.dir + "/s", self.dir + "/m"
         d = f"file={image},format=raw,snapshot=on,if=" + ("floppy" if drive == "floppy" else "ide")

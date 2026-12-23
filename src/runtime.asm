@@ -45,6 +45,7 @@ entry:
     call init_screen
     call init_interrupts
     call init_serial
+    call mount
     rdtsc
     or eax, 1
     mov [seed], eax
@@ -965,6 +966,15 @@ scancode:                           ; al, set 1
 .n1:
     test ah, ah
     jz .plain
+    mov edi, special_keys           ; arrows and friends
+    mov ecx, SPECIALS
+    repne scasb
+    jne .n2
+    cmp dword [live], 0
+    jne .n2
+    mov al, [edi-special_keys-1+special_codes]
+    jmp key_push
+.n2:
     cmp al, 0x1c                    ; keypad enter
     je .plain
     cmp al, 0x35                    ; keypad slash
@@ -1019,7 +1029,15 @@ scancode:                           ; al, set 1
     jmp key_push
 .ctrlkey:
     and al, 0x1f
-    cmp al, 3                       ; Ctrl+C is the only one we use
+    cmp al, 3
+    je key_push
+    cmp dword [live], 0
+    jne .out
+    cmp al, 17                      ; Ctrl+Q, S and X are for editors
+    je key_push
+    cmp al, 19
+    je key_push
+    cmp al, 24
     je key_push
     ret
 
@@ -1053,7 +1071,7 @@ do_break:
     call putz
     jmp rt_abort
 
-; Live keys (ky): ip doesn't wait for Enter. It waits for the next tick, then gives the
+; Live keys (KY): ip doesn't wait for Enter. It waits for the next tick, then gives the
 ; key being held, or an empty line. Several held keys take turns. Arrows count as WASD.
 live_key:                           ; -> al = key, 0 = none
     call flush
@@ -1099,6 +1117,8 @@ live_key:                           ; -> al = key, 0 = none
     je .no
     and byte [keys+edx], 1
     mov al, [keymap+edx]
+    cmp al, 27
+    je .no
     cmp edx, 0x48
     jb .char
     mov al, [arrows+edx-0x48]
@@ -1115,6 +1135,8 @@ live_key:                           ; -> al = key, 0 = none
 
 op_ky:                              ; ebx = ticks per second, 0 = back to normal typing
     call to_int
+    cmp eax, [live]                 ; no change: keep what was typed ahead
+    je live_set.out
 live_set:
     mov [live], eax
     imul eax, [jiffies]
@@ -1125,6 +1147,7 @@ live_set:
     mov ecx, 128
     xor eax, eax
     rep stosb
+.out:
     ret
 
 rt_tick:                            ; called before every jump: lets Ctrl+C stop loops
@@ -1207,7 +1230,7 @@ rt_exit:                            ; the running program ends here
     clc
     ret
 
-rt_abort:                           ; Ctrl+C or an error: go to the tr label, if any
+rt_abort:                           ; Ctrl+C or an error: go to the TR label, if any
     cmp dword [trap], 0
     je rt_exit
     mov esp, [frame]
@@ -1736,6 +1759,7 @@ op_co:
 op_ip:
     push eax
     mov edi, tmpbuf
+    mov dword [hist_at], 0
     cmp dword [live], 0
     je .key
     call live_key
@@ -1754,6 +1778,12 @@ op_ip:
     je .enter
     cmp al, 8
     je .bs
+    mov edx, 1
+    cmp al, 1                       ; up: an older line
+    je .history
+    neg edx
+    cmp al, 2                       ; down: a newer one
+    je .history
     cmp al, ' '
     jb .key
     cmp edi, tmpbuf+1000
@@ -1764,12 +1794,46 @@ op_ip:
 .bs:
     cmp edi, tmpbuf
     je .key
+    call .rubout
+    jmp .key
+.rubout:
     dec edi
+    mov al, 8
     call putc
     mov al, ' '
     call putc
     mov al, 8
+    jmp putc
+.history:
+    add edx, [hist_at]
+    js .key
+    cmp edx, [hist_n]
+    ja .key
+    cmp edx, HISTORY
+    ja .key
+    mov [hist_at], edx
+.erase:
+    cmp edi, tmpbuf
+    je .erased
+    call .rubout
+    jmp .erase
+.erased:
+    test edx, edx                   ; back past the newest: an empty line
+    jz .key
+    mov esi, [hist_n]
+    sub esi, edx
+    and esi, HISTORY-1
+    shl esi, 10
+    add esi, history
+    mov ecx, [esi]
+    add esi, 4
+    test ecx, ecx
+    jz .key
+.recall:
+    lodsb
+    stosb
     call putc
+    loop .recall
     jmp .key
 .enter:
     call putc
@@ -1950,14 +2014,20 @@ op_ru:                              ; run program named by ebx; eax = 1, or 0 if
 ; ---------------------------------------------- compiling typed Derplang
 ; The same job derpc.py does, done here for a line of text. Slots are kept from line
 ; to line, so variables last until a reboot.
-JTOKENS equ 1024
-JSLOTS  equ 2048
+JTOKENS equ 4096
+JSLOTS  equ 8192
 JTEXT   equ 0x20000
 JBUFS   equ 32
 jslots  equ jit_base
 jtext   equ jslots + JSLOTS*SLOT
 jcode   equ jtext + JTEXT
-jbufs   equ jcode + 0x20000
+jptr    equ jcode + 0x40000
+jlen    equ jptr + JTOKENS*4
+jtable  equ jlen + JTOKENS*4
+jsource equ jtable + JTOKENS*4      ; the line being compiled, without line breaks
+history equ jsource + 0x4000        ; HISTORY lines of 1 KB: length, text
+HISTORY equ 32
+jbufs   equ jit_base + 0x100000
 
 op_de:                              ; compile and run ebx; eax = 1, or 0 if it isn't Derplang
     push eax
@@ -2018,27 +2088,31 @@ jit_compile:                        ; esi, ecx = text; CF set if it holds no com
     cmp ecx, 0x4000
     ja .long
     xor ebx, ebx
+    mov edi, jsource
+    lea ebp, [esi+ecx]
 .colon:
-    jecxz .split
-    cmp byte [esi], ':'
-    jne .token
-    inc esi
-    dec ecx
-    jmp .colon
-.token:
+    cmp esi, ebp
+    jae .split
+    lodsb
+    cmp al, ':'
+    je .colon
     cmp ebx, JTOKENS
     jae .long
-    mov [jptr+ebx*4], esi
-    mov edx, ecx
+    mov [jptr+ebx*4], edi
 .letter:
-    inc esi
-    dec ecx
-    jz .ended
-    cmp byte [esi], ':'
+    cmp al, 10
+    je .skip
+    stosb
+.skip:
+    cmp esi, ebp
+    jae .ended
+    lodsb
+    cmp al, ':'
     jne .letter
 .ended:
-    sub edx, ecx
-    mov [jlen+ebx*4], edx
+    mov eax, edi
+    sub eax, [jptr+ebx*4]
+    mov [jlen+ebx*4], eax
     inc ebx
     jmp .colon
 .long:
@@ -2283,7 +2357,7 @@ jit_command:                        ; ebx = token, ebp = its optable entry
 .call:
     mov edx, [ebp+4]
     jmp jit_call
-.regs db 0xb8, 0xbb, 0xb9
+.regs db 0xb8, 0xbb, 0xb9, 0xba
 .la:
     mov al, 0xb8
     lea edx, [ebx+1]
@@ -2455,6 +2529,648 @@ op_ti:                              ; eax = "YYYY-MM-DD HH:MM:SS"
     loop .r
     ret
 
+; ---------------------------------------------------------------- text tools
+op_le:                              ; eax = length of ebx
+    push eax
+    call to_str
+    pop eax
+    mov [tmpd], ecx
+    fild dword [tmpd]
+    jmp store_num
+
+op_ch:                              ; eax = the character numbered ebx
+    push eax
+    call to_int
+    mov [tmpbuf], al
+    pop eax
+    mov edi, tmpbuf+1
+    jmp store_tmp
+
+op_cu:                              ; eax = part of ebx: from character ecx, edx long
+    push eax
+    push ebx
+    mov ebx, ecx
+    call to_int
+    push eax
+    mov ebx, edx
+    call to_int
+    mov edx, eax                    ; length
+    pop edi                         ; start, from 1
+    pop ebx
+    call to_str
+    dec edi
+    jns .s
+    add edx, edi                    ; starts before the text
+    xor edi, edi
+.s:
+    sub ecx, edi                    ; what is left after the start
+    jle .empty
+    cmp edx, ecx
+    jl .l
+    mov edx, ecx
+.l:
+    test edx, edx
+    jle .empty
+    add esi, edi
+    mov ecx, edx
+    mov edi, tmpbuf
+    call copy
+    pop eax
+    jmp store_tmp
+.empty:
+    pop eax
+    mov edi, tmpbuf
+    jmp store_tmp
+
+op_fi:                              ; eax = where character ecx first is in ebx, 0 = nowhere
+    call find_args
+    mov edx, ecx
+    jecxz find_none
+    repne scasb
+    jne find_none
+    sub edx, ecx
+find_store:
+    pop eax
+    mov [tmpd], edx
+    fild dword [tmpd]
+    jmp store_num
+find_none:
+    xor edx, edx
+    jmp find_store
+
+op_fr:                              ; the same, but the last one
+    call find_args
+    jecxz find_none
+    lea edi, [edi+ecx-1]
+    std
+    repne scasb
+    cld
+    jne find_none
+    lea edx, [ecx+1]
+    jmp find_store
+
+find_args:                          ; -> edi, ecx = text, al = character; saves eax for later
+    pop edx
+    push eax
+    push edx
+    push ebx
+    mov ebx, ecx
+    call to_str
+    mov al, 0
+    jecxz .none
+    mov al, [esi]
+.none:
+    pop ebx
+    push eax
+    call to_str
+    pop eax
+    mov edi, esi
+    ret
+
+op_wo:                              ; eax = first word of ebx
+    push eax
+    call to_str
+    mov edi, tmpbuf
+.next:
+    jecxz .end
+    lodsb
+    dec ecx
+    cmp al, ' '
+    je .end
+    stosb
+    jmp .next
+.end:
+    pop eax
+    jmp store_tmp
+
+op_re:                              ; eax = the rest, after the first word
+    push eax
+    call to_str
+.skip:
+    jecxz .copy
+    lodsb
+    dec ecx
+    cmp al, ' '
+    jne .skip
+.copy:
+    mov edi, tmpbuf
+    call copy
+    pop eax
+    jmp store_tmp
+
+op_gk:                              ; eax = one key: a character, or a name such as Up
+    push eax
+    call getc
+    mov edi, tmpbuf
+    cmp al, ' '
+    jae .char
+    mov [last_code], al
+    mov esi, key_names
+.look:
+    cmp byte [esi], 0
+    je .unknown
+    cmp [esi], al
+    lea esi, [esi+1]
+    je .name
+.past:
+    lodsb
+    test al, al
+    jnz .past
+    pop eax
+    push eax
+    mov al, [last_code]
+    jmp .look
+.unknown:
+    pop eax
+    jmp op_gk
+.name:
+    lodsb
+    test al, al
+    jz .done
+    stosb
+    jmp .name
+.char:
+    stosb
+.done:
+    pop eax
+    jmp store_tmp
+
+op_hs:                              ; remember ebx for the up arrow
+    call to_str
+    jecxz .out
+    cmp ecx, 1000
+    ja .out
+    mov edi, [hist_n]
+    inc dword [hist_n]
+    and edi, HISTORY-1
+    shl edi, 10
+    add edi, history
+    mov [edi], ecx
+    add edi, 4
+    call copy
+.out:
+    ret
+
+op_ut:                              ; eax = seconds since boot
+    push eax
+    mov eax, [jiffies]
+    xor edx, edx
+    mov ecx, 100
+    div ecx
+    mov [tmpd], eax
+    pop eax
+    fild dword [tmpd]
+    jmp store_num
+
+op_mm:                              ; eax = fact number ebx about the machine
+    push eax
+    call to_int
+    cmp eax, 1
+    jb .total
+    je .used
+    cmp eax, 3
+    jb .variables
+    je .files
+    xor eax, eax                    ; 4: is there a disk to save on?
+    cmp dword [disk], 0
+    setne al
+    jmp .store
+.total:                             ; 0: memory in KB
+    movzx eax, word [mem_low]
+    movzx edx, word [mem_high]
+    shl edx, 6
+    lea eax, [eax+edx+1024]
+    jmp .store
+.used:                              ; 1: KB set aside by DerpOS
+    mov eax, jbufs + JBUFS*STRMAX
+    shr eax, 10
+    jmp .store
+.variables:                         ; 2: variables made by typed Derplang
+    mov eax, [jnslots]
+    jmp .store
+.files:                             ; 3: saved files
+    xor eax, eax
+    mov edx, files
+.count:
+    cmp dword [edx], 1
+    sbb eax, -1
+    add edx, 64
+    cmp edx, files + FILES*64
+    jb .count
+.store:
+    mov [tmpd], eax
+    pop eax
+    fild dword [tmpd]
+    jmp store_num
+
+; ------------------------------------------------------------------- saved files
+; They live on a disk of their own, so replacing the DerpOS image leaves them alone. Its
+; first sector starts with DERPFS01, then come FILES slots of 33 sectors: a header (DERP,
+; length, name) and 16 KB of text. The headers are kept in memory too. A changed file
+; goes to a free slot before the old one is let go, so losing power never loses both.
+FILES    equ 64
+FILEMAX  equ 16384
+NAMEMAX  equ 31
+iobuf    equ 0x40000
+
+; Look for that disk. Only one that already carries the marker is ever written to.
+mount:
+    mov esi, .places
+.next:
+    movzx edx, word [esi]
+    test edx, edx
+    jz .none
+    movzx eax, byte [esi+2]
+    add esi, 3
+    mov [disk], edx
+    mov [disk_unit], eax
+    push esi
+    xor eax, eax
+    call disk_read
+    jc .no
+    cmp dword [iobuf], 'DERP'
+    jne .no
+    cmp dword [iobuf+4], 'FS01'
+    jne .no
+    pop esi
+    xor ebx, ebx
+.header:
+    call file_sector
+    call disk_read
+    jc .bad
+    mov edi, ebx
+    shl edi, 6
+    add edi, files
+    mov esi, iobuf
+    mov ecx, 16
+    cmp dword [esi], 'DERP'
+    jne .bad
+    cmp dword [esi+4], FILEMAX
+    ja .bad
+    rep movsd
+    mov byte [edi-64+8+NAMEMAX], 0
+.bad:
+    inc ebx
+    cmp ebx, FILES
+    jb .header
+    ret
+.no:
+    pop esi
+    jmp .next
+.none:
+    mov dword [disk], 0
+    ret
+.places dw 0x1f0
+    db 0xe0
+    dw 0x1f0
+    db 0xf0
+    dw 0x170
+    db 0xe0
+    dw 0x170
+    db 0xf0
+    dw 0
+
+file_sector:                        ; ebx = slot -> eax = its header's sector
+    imul eax, ebx, 33
+    inc eax
+    ret
+
+disk_start:                         ; eax = sector, cl = command; CF set on failure
+    push eax
+    push ecx
+    mov edx, [disk]
+    add edx, 0x206                  ; no interrupts, we poll
+    mov al, 2
+    out dx, al
+    mov ecx, [disk_unit]
+    mov edx, [disk]
+    add edx, 6
+    mov eax, [esp+4]
+    shr eax, 24
+    or al, cl
+    out dx, al
+    mov ecx, 15                     ; let the drive notice it was picked
+    add edx, 0x200
+.settle:
+    in al, dx
+    loop .settle
+    call disk_wait
+    jc .fail
+    mov edx, [disk]
+    add edx, 2
+    mov al, 1
+    out dx, al
+    mov eax, [esp+4]
+    inc edx
+    out dx, al
+    shr eax, 8
+    inc edx
+    out dx, al
+    shr eax, 8
+    inc edx
+    out dx, al
+    add edx, 2
+    mov eax, [esp]
+    out dx, al
+    call disk_wait
+.fail:
+    pop ecx
+    pop eax
+    ret
+
+disk_wait:                          ; until not busy; CF set on error, timeout or no drive
+    mov edx, [disk]
+    add edx, 7
+    mov ecx, 5000000
+.poll:
+    in al, dx
+    cmp al, 0xff
+    je .bad
+    test al, 0x80
+    jz .ready
+    loop .poll
+.bad:
+    stc
+    ret
+.ready:
+    test al, 0x21
+    jnz .bad
+    test al, 0x48                   ; ready, or wanting data
+    jz .bad
+    clc
+    ret
+
+disk_read:                          ; eax = sector -> iobuf; keeps eax and ebx
+    pushad
+    mov cl, 0x20
+    call disk_start
+    jc .out
+    mov edx, [disk]
+    mov edi, iobuf
+    mov ecx, 256
+    cld
+    rep insw
+    clc
+.out:
+    popad
+    ret
+
+disk_write:                         ; eax = sector, esi = 512 bytes; moves both on
+    push ebx
+    push ecx
+    push eax
+    mov cl, 0x30
+    call disk_start
+    jc .out
+    mov edx, [disk]
+    mov ecx, 256
+.word:
+    outsw
+    loop .word
+    call disk_wait
+    jc .out
+    mov edx, [disk]                 ; make the drive really store it
+    add edx, 7
+    mov al, 0xe7
+    out dx, al
+    call disk_wait
+.out:
+    pop eax
+    pop ecx
+    pop ebx
+    inc eax                         ; leaves CF alone
+    ret
+
+find_file:                          ; esi, ecx = name -> ebx = slot; CF set if none
+    xor ebx, ebx
+    cmp ecx, NAMEMAX
+    ja .none
+    jecxz .none
+.next:
+    mov edx, ebx
+    shl edx, 6
+    cmp dword [files+edx], 0
+    je .no
+    lea edi, [files+edx+8]
+    cmp byte [edi+ecx], 0
+    jne .no
+    push esi
+    push ecx
+    repe cmpsb
+    pop ecx
+    pop esi
+    je .found
+.no:
+    inc ebx
+    cmp ebx, FILES
+    jb .next
+.none:
+    stc
+    ret
+.found:
+    clc
+    ret
+
+drop_file:                          ; ebx = slot
+    pushad
+    mov edi, ebx
+    shl edi, 6
+    mov dword [files+edi], 0
+    mov edi, iobuf
+    xor eax, eax
+    mov ecx, 128
+    rep stosd
+    call file_sector
+    mov esi, iobuf
+    call disk_write
+    popad
+    ret
+
+op_er:                              ; erase file ebx; eax = 1 if there was one
+    push eax
+    call to_str
+    call find_file
+    pop eax
+    jc op_nu.no
+    call drop_file
+    jc op_nu.no
+    jmp op_nu.yes
+
+op_sa:                              ; save text ecx as file ebx; eax = 1 if it worked
+    push eax
+    push ecx
+    cmp dword [disk], 0
+    je .fail2
+    call to_str
+    dec ecx
+    cmp ecx, NAMEMAX-1              ; 1 to 31 characters
+    ja .fail2
+    inc ecx
+    mov edi, filename               ; also the header being built
+    push ecx
+    mov ecx, 16
+    xor eax, eax
+    rep stosd
+    pop ecx
+    mov edi, filename+8
+    rep movsb
+    pop ebx
+    call to_str
+    cmp ecx, FILEMAX
+    ja .fail
+    mov dword [filename], 'DERP'
+    mov [filename+4], ecx
+    push ecx
+    mov edi, iobuf
+    push edi
+    push esi
+    push ecx
+    mov ecx, FILEMAX/4
+    xor eax, eax
+    rep stosd
+    pop ecx
+    pop esi
+    pop edi
+    rep movsb
+    pop ebp                         ; length
+    xor ebx, ebx
+.free:
+    mov edx, ebx
+    shl edx, 6
+    cmp dword [files+edx], 0
+    je .slot
+    inc ebx
+    cmp ebx, FILES
+    jb .free
+    jmp .fail
+.slot:
+    mov edx, ebx                    ; the last free slot is only for replacing a file
+.spare:
+    inc edx
+    cmp edx, FILES
+    jae .last
+    mov eax, edx
+    shl eax, 6
+    cmp dword [files+eax], 0
+    jne .spare
+    jmp .write
+.last:
+    push ebx
+    call .name
+    call find_file
+    pop ebx
+    jc .fail
+.write:
+    call file_sector
+    inc eax
+    mov esi, iobuf
+    add ebp, iobuf
+.data:
+    cmp esi, ebp
+    jae .header
+    call disk_write
+    jc .fail
+    jmp .data
+.header:
+    mov edi, iobuf
+    push edi
+    xor eax, eax
+    mov ecx, 128
+    rep stosd
+    pop edi
+    mov esi, filename
+    mov ecx, 16
+    rep movsd
+    call file_sector
+    mov esi, iobuf
+    call disk_write
+    jc .fail
+    push ebx                        ; the old version, if any, can go now
+    call .name
+    call find_file
+    jc .new
+    call drop_file
+.new:
+    pop edi
+    shl edi, 6
+    add edi, files
+    mov esi, filename
+    mov ecx, 16
+    rep movsd
+    pop eax
+    jmp op_nu.yes
+.fail2:
+    pop ecx
+.fail:
+    pop eax
+    jmp op_nu.no
+.name:                              ; -> esi, ecx
+    mov esi, filename+8
+    mov edi, esi
+    xor eax, eax
+    mov ecx, 32
+    repne scasb
+    mov ecx, edi
+    sub ecx, esi
+    dec ecx
+    ret
+
+op_lo:                              ; eax = text of file ebx, or the number 0 if none
+    push eax
+    call to_str
+    call find_file
+    jc .none
+    mov edx, ebx
+    shl edx, 6
+    mov ebp, [files+edx+4]
+    call file_sector
+    mov edi, tmpbuf
+.next:
+    cmp ebp, 0
+    jle .done
+    inc eax
+    call disk_read
+    jc .none
+    mov esi, iobuf
+    mov ecx, 128
+    rep movsd
+    sub ebp, 512
+    jmp .next
+.done:
+    add edi, ebp                    ; step back over the padding
+    pop eax
+    jmp store_tmp
+.none:
+    pop eax
+    jmp op_nu.no
+
+op_li:                              ; eax = name of saved file number ebx, or 0 past the end
+    push eax
+    call to_int
+    mov ecx, eax
+    pop eax
+    mov edx, files-64
+.next:
+    add edx, 64
+    cmp edx, files + FILES*64
+    jae op_nu.no
+    cmp dword [edx], 0
+    je .next
+    dec ecx
+    jnz .next
+    lea esi, [edx+8]
+    mov edi, tmpbuf
+    push eax
+.copy:
+    lodsb
+    test al, al
+    jz .end
+    stosb
+    jmp .copy
+.end:
+    pop eax
+    jmp store_tmp
+
 op_rb:
     cli
     mov ecx, 0x10000
@@ -2472,7 +3188,7 @@ op_rb:
     lidt [zero_idt]                 ; triple fault if the controller ignored us
     int3
 
-op_of:
+op_pw:
     mov dx, 0x604                   ; QEMU
     mov ax, 0x2000
     out dx, ax
@@ -2503,6 +3219,13 @@ e_many   db "Too many text variables. Reboot to forget them.", 0
 e_loop   db "fo can't repeat that.", 0
 zero_word dw 0
 e_args   db "A command ran out of arguments.", 0
+special_keys  db 0x48, 0x50, 0x4b, 0x4d, 0x47, 0x4f, 0x53
+SPECIALS equ $-special_keys
+special_codes db 1, 2, 4, 5, 6, 7, 11
+key_names:                          ; what GK calls each code
+    db 1, "Up", 0, 2, "Down", 0, 4, "Left", 0, 5, "Right", 0, 6, "Home", 0, 7, "End", 0
+    db 8, "Back", 0, 9, "Tab", 0, 10, "Enter", 0, 11, "Del", 0
+    db 17, "Quit", 0, 24, "Quit", 0, 19, "Save", 0, 27, "Esc", 0, 0
 arrows   db "w", 0, "-a", 0, "d+", 0, "s", 0, 0, 0 ; scan codes 0x48 to 0x53
 align 4
 palette  dd 0x000000, 0x0000aa, 0x00aa00, 0x00aaaa, 0xaa0000, 0xaa00aa, 0xaa5500, 0xaaaaaa
@@ -2522,13 +3245,13 @@ zero_idt dw 0
 idtr     dw 2047
          dd idt
 keymap:
-    db 0, 0, "1234567890-=", 8, 9, "qwertyuiop[]", 10, 0, "asdfghjkl;'`", 0
+    db 0, 27, "1234567890-=", 8, 9, "qwertyuiop[]", 10, 0, "asdfghjkl;'`", 0
     db "\zxcvbnm,./", 0, "*", 0, " "
     times 0x47-($-keymap) db 0
     db "789-456+1230."
 KEYS equ $-keymap
 keymap_shift:
-    db 0, 0, "!@#$%^&*()_+", 8, 9, "QWERTYUIOP{}", 10, 0, 'ASDFGHJKL:"~', 0
+    db 0, 27, "!@#$%^&*()_+", 8, 9, "QWERTYUIOP{}", 10, 0, 'ASDFGHJKL:"~', 0
     db "|ZXCVBNM<>?", 0, "*", 0, " "
     times 0x47-($-keymap_shift) db 0
     db "789-456+1230."
@@ -2542,11 +3265,15 @@ shown    resd CELLS*2
 idt      resb 2048
 keys     resb 128
 jprog    resd 8                     ; program table entry for typed Derplang
-jptr     resd JTOKENS
-jlen     resd JTOKENS
-jtable   resd JTOKENS
 jcount   resd 1
 jnslots  resd 1
+hist_n   resd 1
+hist_at  resd 1
+disk     resd 1                     ; its first port, 0 = nowhere to save
+disk_unit resd 1
+files    resb FILES*64
+filename resb 64
+last_code resb 4
 jntext   resd 1
 jnbufs   resd 1
 ring     resb 256
