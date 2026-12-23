@@ -1,0 +1,3 @@
+# Derplang programs are one line. Never change their line endings.
+*.derp -text -diff linguist-language=Text
+*.img binary

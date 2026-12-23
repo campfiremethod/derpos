@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DerpOS</title>
+<meta name="claude:search" content="DerpOS, a small operating system written in Derplang, booting in an x86 emulator in the browser. Type commands or Derplang at the prompt, or start doom. A black screen with a text terminal.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html, body { margin: 0; height: 100%; background: #000; color: #aaa; font: 16px monospace; }
+body { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100dvh; overflow: hidden; }
+#screen > div { font: min(16px, 2vw)/1 monospace; white-space: pre; }
+/* The largest 4:3 picture that fits, less the touch keys. */
+#screen > canvas { display: none; --w: min(100vw, (100dvh - var(--keys, 0px)) * 4 / 3); width: var(--w) !important; height: calc(var(--w) * 3 / 4) !important; }
+#typing { position: fixed; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
+#keys { display: none; }
+@media (pointer: coarse) {
+  body { --keys: 56px; justify-content: flex-start; }
+  #keys { display: flex; gap: 4px; width: 100%; height: 56px; padding: 4px; box-sizing: border-box; }
+  #keys button { flex: 1; background: #222; color: #ccc; border: 0; font: 16px monospace; touch-action: none; user-select: none; -webkit-user-select: none; }
+}
+</style>
+</head>
+<body>
+<div id="status" role="status">Loading</div>
+<div id="screen"><div></div><canvas></canvas></div>
+<div id="keys">
+  <button data-key="ArrowLeft" aria-label="Left">←</button>
+  <button data-key="ArrowUp" aria-label="Up">↑</button>
+  <button data-key="ArrowDown" aria-label="Down">↓</button>
+  <button data-key="ArrowRight" aria-label="Right">→</button>
+  <button data-key="f">F</button>
+  <button data-key="r">R</button>
+  <button data-key="x">X</button>
+</div>
+<input id="typing" aria-label="Keyboard input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+<script src="v86/libv86.js"></script>
+<script>
+// To update DerpOS, replace this file.
+const DISK = "derpos.img";
+
+const status = document.getElementById("status");
+const typing = document.getElementById("typing");
+
+const emulator = new V86({
+  wasm_path: "v86/v86.wasm",
+  bios: { url: "v86/seabios.bin" },
+  vga_bios: { url: "v86/vgabios.bin" },
+  hda: { url: DISK },
+  memory_size: 128 * 1024 * 1024,
+  screen: { container: document.getElementById("screen") },
+  disable_keyboard: true,
+  disable_mouse: true,
+  autostart: true,
+});
+emulator.add_listener("download-progress", e => {
+  if (e.file_name === DISK && e.total) status.textContent = `Loading ${Math.floor(100 * e.loaded / e.total)}%`;
+});
+emulator.add_listener("download-error", e => {
+  status.textContent = `Could not load ${e.file_name}`;
+});
+emulator.add_listener("emulator-started", () => status.remove());
+
+// Keyboard. DerpOS expects a US keyboard, so characters are translated to US keys here and
+// every layout types what is printed on its keys. SHIFT marks keys that need shift.
+const SHIFT = 0x100, EXT = 0x200;
+const KEYS = { Escape: 0x01, Backspace: 0x0e, Tab: 0x0f, Enter: 0x1c, " ": 0x39,
+  ArrowUp: EXT | 0x48, ArrowLeft: EXT | 0x4b, ArrowRight: EXT | 0x4d, ArrowDown: EXT | 0x50 };
+[[0x02, "1234567890-=", "!@#$%^&*()_+"], [0x10, "qwertyuiop[]", "QWERTYUIOP{}"],
+ [0x1e, "asdfghjkl;'`", "ASDFGHJKL:\"~"], [0x2b, "\\zxcvbnm,./", "|ZXCVBNM<>?"]]
+  .forEach(([first, plain, shifted]) => {
+    [...plain].forEach((c, i) => KEYS[c] = first + i);
+    [...shifted].forEach((c, i) => KEYS[c] = SHIFT | first + i);
+  });
+
+// Everything goes through one queue, so keys pressed during a paste stay in order.
+const queue = [];
+let sending = false;
+function send(codes) {
+  queue.push(codes);
+  if (!sending) next();
+}
+function next() {
+  sending = queue.length > 0;
+  if (!sending) return;
+  const codes = queue.shift();
+  if (emulator.is_running()) emulator.keyboard_send_scancodes(codes);
+  setTimeout(next, 5);
+}
+const press = k => send([...(k & SHIFT ? [0x2a] : []), ...(k & EXT ? [0xe0] : []), k & 0x7f, ...(k & SHIFT ? [0xaa] : [])]);
+const release = k => send([...(k & EXT ? [0xe0] : []), k & 0x7f | 0x80]);
+
+const held = new Map();
+function letGo(id) {
+  if (held.has(id)) release(held.get(id));
+  held.delete(id);
+}
+
+addEventListener("keydown", e => {
+  if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "c") {
+    e.preventDefault();
+    send([0x1d, 0x2e, 0xae, 0x9d]);
+    return;
+  }
+  if (e.metaKey || (e.ctrlKey && !e.altKey) || e.isComposing) return;
+  const k = KEYS[e.key];
+  if (k === undefined) return;
+  e.preventDefault();
+  held.set(e.code || e.key, k);
+  press(k);
+});
+addEventListener("keyup", e => letGo(e.code || e.key));
+addEventListener("blur", () => [...held.keys()].forEach(letGo));
+
+function type(text) {
+  for (const c of text.replace(/\r\n?/g, "\n")) {
+    const k = KEYS[c === "\n" ? "Enter" : c];
+    if (k !== undefined) { press(k); release(k); }
+  }
+}
+addEventListener("paste", e => { e.preventDefault(); type(e.clipboardData.getData("text")); });
+
+// Phone keyboards often send text instead of key presses. The space is there to be deleted,
+// which is how a backspace shows up.
+typing.value = " ";
+typing.addEventListener("input", e => {
+  if (e.isComposing) return;
+  if (typing.value === "") { press(KEYS.Backspace); release(KEYS.Backspace); }
+  else type(typing.value.slice(1));
+  typing.value = " ";
+});
+typing.addEventListener("compositionend", () => { type(typing.value.slice(1)); typing.value = " "; });
+document.getElementById("screen").addEventListener("click", () => typing.focus({ preventScroll: true }));
+if (!matchMedia("(pointer: coarse)").matches) typing.focus({ preventScroll: true });
+
+for (const b of document.querySelectorAll("#keys button")) {
+  const k = KEYS[b.dataset.key];
+  b.addEventListener("pointerdown", e => { e.preventDefault(); held.set(b, k); press(k); });
+  for (const t of ["pointerup", "pointercancel", "pointerleave"]) b.addEventListener(t, () => letGo(b));
+  b.addEventListener("contextmenu", e => e.preventDefault());
+}
+</script>
+</body>
+</html>
